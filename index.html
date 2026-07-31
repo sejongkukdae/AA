@@ -1,0 +1,412 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <title>SILENT SCOPE: SHADOW</title>
+    <style>
+        * { margin:0; padding:0; box-sizing:border-box; user-select:none; }
+        body { background:#0a0d14; color:#fff; font-family:'Segoe UI',sans-serif; display:flex; justify-content:center; align-items:center; min-height:100vh; overflow:hidden; }
+        #container { position:relative; width:800px; height:600px; border:2px solid #334155; box-shadow:0 0 40px rgba(0,255,150,0.15); border-radius:8px; overflow:hidden; cursor:none; }
+        canvas { display:block; background:#05070a; }
+        .ui { position:absolute; top:0; left:0; width:100%; height:100%; display:flex; flex-direction:column; justify-content:center; align-items:center; background:rgba(5,7,10,0.88); backdrop-filter:blur(6px); z-index:20; }
+        h1 { font-size:3rem; color:#10b981; text-shadow:0 0 20px #10b981; margin-bottom:10px; letter-spacing:2px; }
+        p { color:#94a3b8; font-size:1.1rem; line-height:1.6; text-align:center; margin-bottom:20px; }
+        .btn { padding:12px 36px; font-size:1.2rem; font-weight:bold; color:#05070a; background:#10b981; border:none; border-radius:30px; cursor:pointer; box-shadow:0 0 15px #10b981; transition:0.2s; }
+        .btn:hover { background:#34d399; transform:scale(1.05); }
+        .hidden { display:none !important; }
+    </style>
+</head>
+<body>
+
+<div id="container">
+    <canvas id="game" width="800" height="600"></canvas>
+    
+    <div id="startScreen" class="ui">
+        <h1>SILENT SCOPE</h1>
+        <p><b>[마우스]</b> 조준 / <b>[클릭]</b> 발사<br><b>[Space]</b> 숨참기(조준 안정) / <b>[R]</b> 재장전<br>적을 암살하고 민간인을 보호하세요.</p>
+        <button class="btn" onclick="startGame()">작전 개시</button>
+    </div>
+
+    <div id="overScreen" class="ui hidden">
+        <h1 style="color:#ef4444; text-shadow:0 0 20px #ef4444;">MISSION FAILED</h1>
+        <p>제거한 적: <span id="finalKills" style="color:#10b981; font-weight:bold;">0</span><br>최종 점수: <span id="finalScore" style="color:#38bdf8; font-weight:bold;">0</span></p>
+        <button class="btn" onclick="startGame()">재도전</button>
+    </div>
+</div>
+
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+// Web Audio 효과음
+const actx = new (window.AudioContext || window.webkitAudioContext)();
+function playSound(type) {
+    if (actx.state === 'suspended') actx.resume();
+    const osc = actx.createOscillator();
+    const gain = actx.createGain();
+    
+    if (type === 'shot') {
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(300, actx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(30, actx.currentTime + 0.3);
+        gain.gain.setValueAtTime(0.5, actx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.01, actx.currentTime + 0.3);
+    } else if (type === 'hit') {
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(150, actx.currentTime);
+        gain.gain.setValueAtTime(0.3, actx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.01, actx.currentTime + 0.1);
+    } else if (type === 'reload') {
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(800, actx.currentTime);
+        gain.gain.setValueAtTime(0.1, actx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.01, actx.currentTime + 0.15);
+    }
+    osc.connect(gain);
+    gain.connect(actx.destination);
+    osc.start();
+    osc.stop(actx.currentTime + 0.3);
+}
+
+// 게임 변수
+let mouse = { x: 400, y: 300 };
+let scope = { x: 400, y: 300, rx: 400, ry: 300 };
+let isSpace = false;
+let breath = 100;
+let ammo = 5;
+let isReloading = false;
+let score = 0;
+let kills = 0;
+let hp = 100;
+let wind = (Math.random() - 0.5) * 4;
+let recoil = 0;
+let active = false;
+
+let targets = [];
+let particles = [];
+let texts = [];
+
+// 창문 및 건물 배경 구조 데이터
+const buildings = [
+    { x: 50, y: 150, w: 200, h: 450, color: '#0f172a' },
+    { x: 300, y: 100, w: 220, h: 500, color: '#1e293b' },
+    { x: 560, y: 200, w: 190, h: 400, color: '#0f172a' }
+];
+
+const windows = [];
+buildings.forEach((b, bIdx) => {
+    for (let r = 0; r < 4; r++) {
+        for (let c = 0; c < 3; c++) {
+            windows.push({
+                x: b.x + 20 + c * 55,
+                y: b.y + 30 + r * 70,
+                w: 35,
+                h: 50,
+                lit: Math.random() > 0.5
+            });
+        }
+    }
+});
+
+// 이벤트 리스너
+canvas.addEventListener('mousemove', e => {
+    const rect = canvas.getBoundingClientRect();
+    mouse.x = e.clientX - rect.left;
+    mouse.y = e.clientY - rect.top;
+});
+
+window.addEventListener('keydown', e => {
+    if (e.code === 'Space') isSpace = true;
+    if (e.code === 'KeyR' && ammo < 5 && !isReloading) reload();
+});
+
+window.addEventListener('keyup', e => {
+    if (e.code === 'Space') isSpace = false;
+});
+
+canvas.addEventListener('click', shoot);
+
+function reload() {
+    isReloading = true;
+    playSound('reload');
+    setTimeout(() => {
+        ammo = 5;
+        isReloading = false;
+    }, 1200);
+}
+
+function spawnTarget() {
+    if (targets.length >= 4) return;
+    const win = windows[Math.floor(Math.random() * windows.length)];
+    const isEnemy = Math.random() > 0.25; // 75% 적, 25% 민간인
+    
+    // 이미 해당 창문에 타겟이 존재하는지 확인
+    if (!targets.some(t => t.x === win.x + 10 && t.y === win.y + 15)) {
+        targets.push({
+            x: win.x + 10,
+            y: win.y + 15,
+            w: 16,
+            h: 30,
+            isEnemy: isEnemy,
+            timer: 0,
+            maxTime: isEnemy ? 180 + Math.random() * 100 : 250,
+            alert: 0
+        });
+    }
+}
+
+function shoot() {
+    if (!active || ammo <= 0 || isReloading) return;
+
+    ammo--;
+    recoil = 18;
+    playSound('shot');
+
+    // 오차 계산 (바람 + 조준 흔들림)
+    const impactX = scope.rx + (isSpace ? wind * 3 : wind * 8);
+    const impactY = scope.ry;
+
+    // 타격 판정
+    let hit = false;
+    for (let i = targets.length - 1; i >= 0; i--) {
+        const t = targets[i];
+        if (impactX >= t.x && impactX <= t.x + t.w && impactY >= t.y && impactY <= t.y + t.h) {
+            hit = true;
+            playSound('hit');
+            
+            // 헤드샷 여부
+            const isHead = impactY <= t.y + 10;
+            
+            if (t.isEnemy) {
+                const pts = isHead ? 250 : 100;
+                score += pts;
+                kills++;
+                addText(isHead ? 'HEADSHOT! +250' : 'TARGET ELIMINATED +100', impactX, impactY, isHead ? '#f59e0b' : '#10b981');
+                addParticles(impactX, impactY, '#ef4444', 12);
+            } else {
+                score = Math.max(0, score - 150);
+                addText('CIVILIAN HIT! -150', impactX, impactY, '#ef4444');
+                addParticles(impactX, impactY, '#38bdf8', 12);
+            }
+            targets.splice(i, 1);
+            break;
+        }
+    }
+
+    if (!hit) {
+        addParticles(impactX, impactY, '#64748b', 5);
+    }
+
+    // 바람 재설정
+    wind = (Math.random() - 0.5) * 5;
+}
+
+function addParticles(x, y, color, count) {
+    for (let i = 0; i < count; i++) {
+        particles.push({
+            x, y,
+            vx: (Math.random() - 0.5) * 6,
+            vy: (Math.random() - 0.5) * 6,
+            color,
+            life: 1.0
+        });
+    }
+}
+
+function addText(str, x, y, color) {
+    texts.push({ str, x, y, color, alpha: 1.0 });
+}
+
+function startGame() {
+    active = true;
+    score = 0;
+    kills = 0;
+    hp = 100;
+    ammo = 5;
+    breath = 100;
+    targets = [];
+    particles = [];
+    texts = [];
+    document.getElementById('startScreen').classList.add('hidden');
+    document.getElementById('overScreen').classList.add('hidden');
+    requestAnimationFrame(loop);
+}
+
+function gameOver() {
+    active = false;
+    document.getElementById('finalKills').innerText = kills;
+    document.getElementById('finalScore').innerText = score;
+    document.getElementById('overScreen').classList.remove('hidden');
+}
+
+// 메인 게임 루프
+let spawnTimer = 0;
+function loop() {
+    if (!active) return;
+
+    // 숨참기 관리
+    if (isSpace && breath > 0) {
+        breath = Math.max(0, breath - 0.8);
+    } else {
+        breath = Math.min(100, breath + 0.4);
+    }
+
+    // 스코프 위치 보정 (흔들림 연산)
+    const swaySpeed = isSpace ? 0.02 : 0.08;
+    const swayAmount = isSpace ? 1.5 : 8.0;
+    const time = Date.now() * swaySpeed;
+    
+    const targetX = mouse.x + Math.sin(time) * swayAmount;
+    const targetY = mouse.y + Math.cos(time * 0.8) * swayAmount + recoil;
+
+    scope.rx += (targetX - scope.rx) * 0.2;
+    scope.ry += (targetY - scope.ry) * 0.2;
+    recoil *= 0.8;
+
+    // 타겟 생성
+    spawnTimer++;
+    if (spawnTimer > 70) {
+        spawnTarget();
+        spawnTimer = 0;
+    }
+
+    // --- 렌더링 시작 ---
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    // 배경 시티 스카이라인
+    buildings.forEach(b => {
+        ctx.fillStyle = b.color;
+        ctx.fillRect(b.x, b.y, b.w, b.h);
+    });
+
+    // 창문
+    windows.forEach(w => {
+        ctx.fillStyle = w.lit ? '#fef08a' : '#1e293b';
+        ctx.fillRect(w.x, w.y, w.w, w.h);
+    });
+
+    // 타겟 업데이트 & 그리기
+    for (let i = targets.length - 1; i >= 0; i--) {
+        const t = targets[i];
+        t.timer++;
+
+        // 경계도(적일 때 발사 위험)
+        if (t.isEnemy) {
+            t.alert = Math.min(100, (t.timer / t.maxTime) * 100);
+            if (t.timer >= t.maxTime) {
+                // 적이 플레이어를 공격
+                hp -= 25;
+                playSound('shot');
+                addText('UNDER FIRE! -25 HP', 400, 200, '#ef4444');
+                targets.splice(i, 1);
+                if (hp <= 0) gameOver();
+                continue;
+            }
+        } else if (t.timer >= t.maxTime) {
+            targets.splice(i, 1);
+            continue;
+        }
+
+        // 실루엣 렌더링
+        ctx.fillStyle = t.isEnemy ? '#dc2626' : '#0284c7';
+        ctx.fillRect(t.x, t.y, t.w, t.h); // 몸통
+        ctx.fillRect(t.x + 3, t.y - 8, 10, 8); // 머리
+
+        // 적 경고 게이지 바
+        if (t.isEnemy) {
+            ctx.fillStyle = 'rgba(0,0,0,0.5)';
+            ctx.fillRect(t.x - 5, t.y - 15, 26, 4);
+            ctx.fillStyle = '#ef4444';
+            ctx.fillRect(t.x - 5, t.y - 15, (t.alert / 100) * 26, 4);
+        }
+    }
+
+    // 파티클
+    for (let i = particles.length - 1; i >= 0; i--) {
+        const p = particles[i];
+        p.x += p.vx; p.y += p.vy; p.life -= 0.05;
+        ctx.fillStyle = p.color;
+        ctx.globalAlpha = Math.max(0, p.life);
+        ctx.fillRect(p.x, p.y, 3, 3);
+        if (p.life <= 0) particles.splice(i, 1);
+    }
+    ctx.globalAlpha = 1.0;
+
+    // 플로팅 텍스트
+    for (let i = texts.length - 1; i >= 0; i--) {
+        const txt = texts[i];
+        txt.y -= 0.8; txt.alpha -= 0.02;
+        ctx.fillStyle = txt.color;
+        ctx.globalAlpha = Math.max(0, txt.alpha);
+        ctx.font = 'bold 15px sans-serif';
+        ctx.fillText(txt.str, txt.x - 30, txt.y);
+        if (txt.alpha <= 0) texts.splice(i, 1);
+    }
+    ctx.globalAlpha = 1.0;
+
+    // --- 스나이퍼 조준경 암전 레이어 (Scope Vignette) ---
+    ctx.save();
+    ctx.fillStyle = 'rgba(2, 6, 23, 0.94)';
+    ctx.beginPath();
+    ctx.rect(0, 0, canvas.width, canvas.height);
+    ctx.arc(scope.rx, scope.ry, 140, 0, Math.PI * 2, true);
+    ctx.fill();
+    ctx.restore();
+
+    // 조준경 원형 테두리 & 크로스헤어
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 10;
+    ctx.beginPath();
+    ctx.arc(scope.rx, scope.ry, 140, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = isSpace ? '#10b981' : '#ef4444';
+    ctx.lineWidth = 1.5;
+    
+    // 십자선
+    ctx.beginPath();
+    ctx.moveTo(scope.rx - 140, scope.ry); ctx.lineTo(scope.rx + 140, scope.ry);
+    ctx.moveTo(scope.rx, scope.ry - 140); ctx.lineTo(scope.rx, scope.ry + 140);
+    ctx.stroke();
+
+    // 밀닷(Mil-dots)
+    ctx.fillStyle = isSpace ? '#10b981' : '#ef4444';
+    for (let d = -100; d <= 100; d += 25) {
+        if (d !== 0) {
+            ctx.fillRect(scope.rx + d - 1, scope.ry - 1, 3, 3);
+            ctx.fillRect(scope.rx - 1, scope.ry + d - 1, 3, 3);
+        }
+    }
+
+    // --- HUD (정보 표시) ---
+    // HP / 체력
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 14px sans-serif';
+    ctx.fillText(`HP: ${hp}`, 20, 30);
+    ctx.fillStyle = '#ef4444';
+    ctx.fillRect(60, 20, hp * 1.2, 10);
+
+    // 숨참기 (Breath)
+    ctx.fillStyle = '#fff';
+    ctx.fillText(`BREATH`, 20, 55);
+    ctx.fillStyle = '#10b981';
+    ctx.fillRect(80, 47, (breath / 100) * 100, 8);
+
+    // 바람 표시 (WIND)
+    ctx.fillStyle = '#38bdf8';
+    ctx.fillText(`WIND: ${wind > 0 ? '→' : '←'} ${Math.abs(wind).toFixed(1)}m/s`, 20, 80);
+
+    // 탄약 및 점수
+    ctx.fillStyle = '#f59e0b';
+    ctx.font = 'bold 16px sans-serif';
+    ctx.fillText(isReloading ? 'RELOADING...' : `AMMO: ${ammo} / 5`, 660, 30);
+    
+    ctx.fillStyle = '#fff';
+    ctx.fillText(`SCORE: ${score}`, 660, 55);
+    ctx.fillText(`KILLS: ${kills}`, 660, 80);
+
+    requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
